@@ -49,3 +49,17 @@ sound_file: "sounds/meow.wav"
 # Optional log file path, in addition to stdout/stderr (which systemd
 # already captures into the journal). Leave null to skip.
 log_file: null
+
+# Lock the trackpad/touchpad in lockstep with the keyboard: whenever the
+# combo above locks or unlocks the keyboard, the trackpad locks or unlocks
+# with it. No separate hotkey - it's driven entirely by the keyboard combo.
+lock_trackpad: true
+
+# Same idea as device_path/device_name above, but for the trackpad. Unlike
+# the keyboard, there's no safe universal name to default to, so this does
+# nothing until you set one of these two. Run:
+#   python3 catlock.py --identify
+# and click the trackpad (instead of typing) when it says to - it works
+# for any device, not just keyboards.
+# trackpad_device_path: "/dev/input/by-id/usb-Some_Touchpad_Name-event-mouse"
+trackpad_device_name: null

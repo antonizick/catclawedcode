@@ -45,7 +45,9 @@ if [[ ! -f "$INSTALL_DIR/config.yaml" ]]; then
     echo "Created config.yaml from config.example.yaml."
     echo "Run: python3 $INSTALL_DIR/catlock.py --identify"
     echo "...type on your target keyboard when it says to, then paste the"
-    echo "device_path (or device_name) it prints into config.yaml."
+    echo "device_path (or device_name) it prints into config.yaml. Run it"
+    echo "again and click your trackpad to also fill in trackpad_device_path"
+    echo "(or trackpad_device_name), if you want the trackpad locked too."
 else
     echo "config.yaml already exists, leaving it alone."
 fi

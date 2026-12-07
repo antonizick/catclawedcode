@@ -4,6 +4,9 @@ catlock - grab a keyboard device exclusively and pass every event through
 to a virtual keyboard unchanged, EXCEPT while "locked", during which all
 key events from that device are swallowed. The same key combination,
 held for a configurable duration, toggles between locked and unlocked.
+Optionally grabs a trackpad/touchpad device the same way, so it locks and
+unlocks in lockstep with the keyboard - a cat that lands on the keyboard
+usually lands on the trackpad too.
 
 Why a passthrough proxy instead of just disabling the device: once a
 device is exclusively grabbed, the compositor (Hyprland, X11, whatever)
@@ -46,9 +49,25 @@ DEFAULT_CONFIG = {
     "hold_seconds": 1.5,
     "notify": True,
     "sound": True,
+    "lock_sound_file": "sounds/meow.wav",
+    "unlock_sound_file": "sounds/meow2.wav",
     "sound_file": "sounds/meow.wav",
     "log_file": None,
+    # Trackpad locking is optional and off by default until configured:
+    # unlike the keyboard, there's no safe universal device_name fallback
+    # to guess at (see README). Set trackpad_device_path or
+    # trackpad_device_name (--identify works for this too - just click the
+    # trackpad instead of typing) to enable it.
+    "lock_trackpad": True,
+    "trackpad_device_path": None,
+    "trackpad_device_name": None,
 }
+
+# Virtual devices this script itself creates. Anything named like this is
+# CatLock's own passthrough output, never a real physical device - excluded
+# from --identify's candidate list so typing/clicking during identification
+# can't be mistaken for "seeing" its own re-emitted events.
+VIRTUAL_DEVICE_PREFIX = "catlock-virtual-"
 
 # Tried in this order; the first one found on PATH is used for the whole run.
 SOUND_PLAYERS = [
@@ -157,14 +176,14 @@ def identify_devices(duration: float) -> None:
         return
     devices = [evdev.InputDevice(p) for p in paths]
     # If catlock is already running against some other device, exclude its
-    # own virtual output - it'll otherwise show up as "seeing" whatever you
-    # type, which is a red herring, not the real physical device.
-    devices = [d for d in devices if d.name != "catlock-virtual-kbd"]
+    # own virtual output(s) - they'll otherwise show up as "seeing" whatever
+    # you type/click, which is a red herring, not the real physical device.
+    devices = [d for d in devices if not d.name.startswith(VIRTUAL_DEVICE_PREFIX)]
     by_fd = {d.fd: d for d in devices}
 
     print(f"Watching {len(devices)} input devices for {duration:.0f}s.")
-    print("Type on the keyboard you want catlock to grab, right now.")
-    print("(Ctrl+C here stops early once you've typed enough.)\n")
+    print("Type on the keyboard (or click the trackpad) you want catlock to grab, right now.")
+    print("(Ctrl+C here stops early once you've typed/clicked enough.)\n")
 
     seen: dict[str, evdev.InputDevice] = {}
     deadline = time.monotonic() + duration
@@ -194,10 +213,10 @@ def identify_devices(duration: float) -> None:
         by_id = find_by_id_symlink(path)
         if by_id:
             print(f"    stable by-id path: {by_id}")
-            print(f'    -> config.yaml: device_path: "{by_id}"')
+            print(f'    -> config.yaml: device_path (or trackpad_device_path): "{by_id}"')
         else:
             print(
-                f'    -> config.yaml: device_name: "{dev.name}"  '
+                f'    -> config.yaml: device_name (or trackpad_device_name): "{dev.name}"  '
                 "(no by-id symlink found - double check --list-devices "
                 "doesn't show this name more than once before relying on "
                 "name matching)"
@@ -252,57 +271,134 @@ def play_sound(player_cmd: list[str], sound_path: Path) -> None:
         log.debug("sound playback failed (non-fatal): %s", exc)
 
 
+class DeviceProxy:
+    """Grabs one evdev device exclusively and re-emits its events, unchanged,
+    on a virtual clone it creates via uinput - except while `locked`, when
+    events are swallowed instead. Used for both the keyboard (which also
+    detects the lock/unlock combo - see CatLock below) and, optionally, the
+    trackpad (which has no combo logic of its own; CatLock just calls
+    set_locked() on it in lockstep with the keyboard)."""
+
+    def __init__(self, label: str, device: evdev.InputDevice, virtual_name: str):
+        self.label = label
+        self.device = device
+        self.pressed: set[int] = set()
+        self.locked = False
+        self.suppress_until_clear = False
+        self.ui = UInput.from_device(device, name=virtual_name)
+
+    def grab(self) -> None:
+        self.device.grab()
+        log.info(
+            "grabbed %s '%s' (%s) exclusively; forwarding via virtual device %s",
+            self.label,
+            self.device.name,
+            self.device.path,
+            self.ui.device.path,
+        )
+
+    def close(self) -> None:
+        log.info(
+            "shutting down: releasing grab on %s (%s) and destroying its virtual device",
+            self.label,
+            self.device.path,
+        )
+        try:
+            self.device.ungrab()
+        except OSError as exc:
+            log.warning("ungrab failed for %s (device may already be gone): %s", self.label, exc)
+        try:
+            self.ui.close()
+        except Exception as exc:
+            log.warning("closing virtual device for %s failed: %s", self.label, exc)
+
+    def _release_all_on_virtual_device(self) -> None:
+        # Reset the virtual device's key/button state so nothing reads as
+        # "stuck down" once we stop forwarding real events for it.
+        for code in list(self.pressed):
+            self.ui.write(ecodes.EV_KEY, code, 0)
+        self.ui.syn()
+
+    def set_locked(self, locked: bool) -> None:
+        self.locked = locked
+        if locked:
+            self._release_all_on_virtual_device()
+            self.suppress_until_clear = False
+        else:
+            # Don't resume forwarding until any physically-held keys/
+            # buttons are all released, so we never emit an "up" with no
+            # matching "down" on the virtual device.
+            self.suppress_until_clear = True
+
+    def handle_event(self, event) -> None:
+        if event.type == ecodes.EV_KEY and event.value in (0, 1):
+            if event.value == 1:
+                self.pressed.add(event.code)
+            else:
+                self.pressed.discard(event.code)
+
+            log.debug(
+                "%s: key %s %s -> pressed=%s",
+                self.label,
+                ecodes.KEY.get(event.code, event.code),
+                "down" if event.value == 1 else "up",
+                sorted(ecodes.KEY.get(c, c) for c in self.pressed),
+            )
+
+            if self.suppress_until_clear and not self.pressed:
+                self.suppress_until_clear = False
+                log.debug("%s: fully released, resuming normal forwarding", self.label)
+
+        if self.locked or self.suppress_until_clear:
+            log.debug("%s: swallowed event while locked: %r", self.label, event)
+            return
+
+        self.ui.write_event(event)
+
+
 class CatLock:
     def __init__(
         self,
-        device: evdev.InputDevice,
+        keyboard: DeviceProxy,
         lock_keys: set[int],
         unlock_keys: set[int],
         hold_seconds: float,
         do_notify: bool,
         sound_player: Optional[list[str]] = None,
-        sound_path: Optional[Path] = None,
+        lock_sound_path: Optional[Path] = None,
+        unlock_sound_path: Optional[Path] = None,
+        trackpad: Optional[DeviceProxy] = None,
     ):
-        self.device = device
+        self.keyboard = keyboard
+        self.trackpad = trackpad
         self.lock_keys = lock_keys
         self.unlock_keys = unlock_keys
         self.hold_seconds = hold_seconds
         self.do_notify = do_notify
         self.sound_player = sound_player
-        self.sound_path = sound_path
+        self.lock_sound_path = lock_sound_path
+        self.unlock_sound_path = unlock_sound_path
 
-        self.pressed: set[int] = set()
-        self.locked = False
         self.combo_since: Optional[float] = None
-        self.suppress_until_clear = False
-
-        self.ui = UInput.from_device(device, name="catlock-virtual-kbd")
 
     def close(self) -> None:
-        log.info("shutting down: releasing grab on %s and destroying virtual device", self.device.path)
-        try:
-            self.device.ungrab()
-        except OSError as exc:
-            log.warning("ungrab failed (device may already be gone): %s", exc)
-        try:
-            self.ui.close()
-        except Exception as exc:
-            log.warning("closing virtual device failed: %s", exc)
+        self.keyboard.close()
+        if self.trackpad is not None:
+            self.trackpad.close()
 
     def run(self) -> None:
-        self.device.grab()
-        log.info(
-            "grabbed '%s' (%s) exclusively; forwarding via virtual device %s",
-            self.device.name,
-            self.device.path,
-            self.ui.device.path,
-        )
+        self.keyboard.grab()
+        if self.trackpad is not None:
+            self.trackpad.grab()
         log.info(
             "lock combo=%s unlock combo=%s hold=%.2fs",
             sorted(ecodes.KEY[c] for c in self.lock_keys),
             sorted(ecodes.KEY[c] for c in self.unlock_keys),
             self.hold_seconds,
         )
+        fds = [self.keyboard.device.fd]
+        if self.trackpad is not None:
+            fds.append(self.trackpad.device.fd)
         try:
             # A plain `for event in device.read_loop()` only re-evaluates
             # anything when a new event arrives - if you hold the combo
@@ -311,37 +407,23 @@ class CatLock:
             # with a short timeout lets us check elapsed hold time on a
             # steady cadence regardless of whether new events show up.
             while True:
-                ready, _, _ = select.select([self.device.fd], [], [], 0.1)
-                if self.device.fd in ready:
-                    for event in self.device.read():
-                        self._handle_event(event)
+                ready, _, _ = select.select(fds, [], [], 0.1)
+                if self.keyboard.device.fd in ready:
+                    for event in self.keyboard.device.read():
+                        self._handle_keyboard_event(event)
+                if self.trackpad is not None and self.trackpad.device.fd in ready:
+                    for event in self.trackpad.device.read():
+                        self.trackpad.handle_event(event)
                 self._check_combo_timeout()
         finally:
             self.close()
 
-    def _release_all_on_virtual_device(self) -> None:
-        # Reset the virtual device's key state so nothing reads as "stuck
-        # down" once we stop forwarding real events for it.
-        for code in list(self.pressed):
-            self.ui.write(ecodes.EV_KEY, code, 0)
-        self.ui.syn()
+    def _handle_keyboard_event(self, event) -> None:
+        self.keyboard.handle_event(event)
 
-    def _handle_event(self, event) -> None:
         if event.type == ecodes.EV_KEY and event.value in (0, 1):
-            if event.value == 1:
-                self.pressed.add(event.code)
-            else:
-                self.pressed.discard(event.code)
-
-            log.debug(
-                "key %s %s -> pressed=%s",
-                ecodes.KEY.get(event.code, event.code),
-                "down" if event.value == 1 else "up",
-                sorted(ecodes.KEY.get(c, c) for c in self.pressed),
-            )
-
-            target = self.unlock_keys if self.locked else self.lock_keys
-            if target and target.issubset(self.pressed):
+            target = self.unlock_keys if self.keyboard.locked else self.lock_keys
+            if target and target.issubset(self.keyboard.pressed):
                 if self.combo_since is None:
                     self.combo_since = time.monotonic()
                     # hold_seconds=0 means fire immediately on press rather
@@ -349,16 +431,6 @@ class CatLock:
                     self._check_combo_timeout()
             else:
                 self.combo_since = None
-
-            if self.suppress_until_clear and not self.pressed:
-                self.suppress_until_clear = False
-                log.debug("chord fully released, resuming normal forwarding")
-
-        if self.locked or self.suppress_until_clear:
-            log.debug("swallowed event while locked: %r", event)
-            return
-
-        self.ui.write_event(event)
 
     def _check_combo_timeout(self) -> None:
         if self.combo_since is None:
@@ -368,27 +440,23 @@ class CatLock:
             self.combo_since = None
 
     def _toggle(self) -> None:
-        self.locked = not self.locked
-        state = "LOCKED" if self.locked else "unlocked"
+        locked = not self.keyboard.locked
+        state = "LOCKED" if locked else "unlocked"
         reason = f"combo held for >= {self.hold_seconds:.2f}s"
-        log.info("keyboard %s (%s)", state, reason)
+        what = "keyboard + trackpad" if self.trackpad is not None else "keyboard"
+        log.info("%s %s (%s)", what, state, reason)
 
-        if self.locked:
-            # Reset the virtual device so modifier/key state can't get
-            # stuck "down" for the rest of the session.
-            self._release_all_on_virtual_device()
-            self.suppress_until_clear = False
-        else:
-            # Don't resume forwarding until the physical chord keys are
-            # all released, so we never emit an "up" with no matching
-            # "down" on the virtual device.
-            self.suppress_until_clear = True
+        self.keyboard.set_locked(locked)
+        if self.trackpad is not None:
+            self.trackpad.set_locked(locked)
 
         if self.do_notify:
-            notify("catlock", f"Keyboard {state.lower()}")
+            notify("catlock", f"{what.capitalize()} {state.lower()}")
 
-        if self.sound_player and self.sound_path:
-            play_sound(self.sound_player, self.sound_path)
+        if self.sound_player:
+            sound_path = self.lock_sound_path if locked else self.unlock_sound_path
+            if sound_path:
+                play_sound(self.sound_player, sound_path)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -454,33 +522,78 @@ def main() -> None:
             )
             sys.exit(1)
 
+    trackpad_device = None
+    if cfg.get("lock_trackpad"):
+        if cfg.get("trackpad_device_path"):
+            trackpad_device = find_device_by_path(cfg["trackpad_device_path"])
+            if trackpad_device is None:
+                log.warning(
+                    "trackpad_device_path '%s' does not resolve to an existing "
+                    "device; continuing with trackpad locking disabled for this run.",
+                    cfg["trackpad_device_path"],
+                )
+        elif cfg.get("trackpad_device_name"):
+            trackpad_device = find_device(cfg["trackpad_device_name"])
+            if trackpad_device is None:
+                log.warning(
+                    "no input device matched trackpad_device_name substring '%s'; "
+                    "continuing with trackpad locking disabled for this run.",
+                    cfg["trackpad_device_name"],
+                )
+        else:
+            log.warning(
+                "lock_trackpad is enabled but neither trackpad_device_path nor "
+                "trackpad_device_name is set; continuing with trackpad locking "
+                "disabled for this run. Run 'python3 catlock.py --identify' and "
+                "click your trackpad during the window to find the right value."
+            )
+
     lock_keys = resolve_keys(cfg["lock_keys"])
     unlock_keys = resolve_keys(cfg["unlock_keys"])
 
     sound_player = None
-    sound_path = None
+    lock_sound_path = None
+    unlock_sound_path = None
     if cfg.get("sound"):
         sound_player = find_sound_player()
-        sound_path = resolve_sound_path(cfg["sound_file"])
+        lock_sound_path = resolve_sound_path(cfg["lock_sound_file"])
+        unlock_sound_path = resolve_sound_path(cfg["unlock_sound_file"])
         if sound_player is None:
             log.warning(
                 "sound is enabled but no player found (tried: %s); "
                 "install one of pipewire, pulseaudio-utils, alsa-utils, or ffmpeg",
                 ", ".join(cmd[0] for cmd in SOUND_PLAYERS),
             )
-        elif not sound_path.exists():
-            log.warning("sound is enabled but sound_file %s does not exist", sound_path)
+        elif not lock_sound_path.exists() or not unlock_sound_path.exists():
+            if not lock_sound_path.exists():
+                log.warning("sound is enabled but lock_sound_file %s does not exist", lock_sound_path)
+            if not unlock_sound_path.exists():
+                log.warning("sound is enabled but unlock_sound_file %s does not exist", unlock_sound_path)
         else:
-            log.info("sound enabled via '%s', file=%s", sound_player[0], sound_path)
+            log.info(
+                "sound enabled via '%s', lock=%s, unlock=%s",
+                sound_player[0],
+                lock_sound_path,
+                unlock_sound_path,
+            )
+
+    keyboard_proxy = DeviceProxy("keyboard", device, virtual_name="catlock-virtual-kbd")
+    trackpad_proxy = (
+        DeviceProxy("trackpad", trackpad_device, virtual_name="catlock-virtual-trackpad")
+        if trackpad_device is not None
+        else None
+    )
 
     catlock = CatLock(
-        device=device,
+        keyboard=keyboard_proxy,
         lock_keys=lock_keys,
         unlock_keys=unlock_keys,
         hold_seconds=float(cfg["hold_seconds"]),
         do_notify=bool(cfg["notify"]),
         sound_player=sound_player,
-        sound_path=sound_path,
+        lock_sound_path=lock_sound_path,
+        unlock_sound_path=unlock_sound_path,
+        trackpad=trackpad_proxy,
     )
 
     def _handle_signal(signum, _frame):
@@ -493,11 +606,12 @@ def main() -> None:
     try:
         catlock.run()
     except PermissionError:
+        devices_desc = device.path if trackpad_device is None else f"{device.path} or {trackpad_device.path}"
         log.error(
             "permission denied opening/grabbing %s. See the README section "
             "'Permissions' - you likely need the udev rule and/or 'input' "
             "group membership installed by install.sh.",
-            device.path,
+            devices_desc,
         )
         sys.exit(1)
     except SystemExit:

@@ -4,11 +4,12 @@
 
 # catclawedcode / CatLock
 
-A cat-proof keyboard lock for Linux. Hit a hotkey combo when you see the
-cat coming, and your keyboard stops sending anything to the OS - no
-accidental keystrokes, no unsaved-work chaos, no cat-typed Slack messages
-- while your screen, mouse/trackpad, and everything else keep working
-normally. Hold the same combo again to unlock.
+A cat-proof keyboard (and trackpad) lock for Linux. Hit a hotkey combo
+when you see the cat coming, and your keyboard - and, if configured, your
+trackpad - stop sending anything to the OS - no accidental keystrokes, no
+cat-typed Slack messages, no cursor flung across three windows - while
+your screen and everything else keep working normally. Hold the same
+combo again to unlock both.
 
 ## How it works
 
@@ -16,19 +17,27 @@ CatLock exclusively "grabs" one physical keyboard device at the kernel
 input (evdev) level and re-emits every event, unchanged, on a virtual
 keyboard device it creates with `uinput`. That virtual device is what
 your compositor/desktop actually sees, so from the OS's point of view
-nothing changes.
+nothing changes. If you configure a trackpad too, it gets the exact same
+treatment through its own separate virtual clone.
 
-While **unlocked**, every keystroke is forwarded through immediately -
-you shouldn't notice CatLock is running at all.
+While **unlocked**, every keystroke (and trackpad move/click/scroll, if
+configured) is forwarded through immediately - you shouldn't notice
+CatLock is running at all.
 
 When you hold the configured key combo for a set duration (default:
 1.5s; set `hold_seconds: 0` to fire the instant all keys are down, no
-hold required), CatLock stops forwarding events from that device. Cat
-walks, sits, or naps on the keyboard: nothing gets through. Holding the
-same combo again for the same duration resumes forwarding. The hold
-timer is checked on a steady poll independent of new key events, so it
-still fires correctly even if you hold the combo perfectly still with no
-other keys changing state in between.
+hold required), CatLock stops forwarding events from the keyboard *and*
+the trackpad (if configured) at the same instant. Cat walks, sits, or
+naps on either: nothing gets through. Holding the same combo again for
+the same duration resumes forwarding on both. The hold timer is checked
+on a steady poll independent of new key events, so it still fires
+correctly even if you hold the combo perfectly still with no other keys
+changing state in between.
+
+Only the keyboard ever watches for the lock/unlock combo - the trackpad
+has no hotkey logic of its own. It's purely a passenger: it locks and
+unlocks exactly when the keyboard does, in the same instant, with no way
+to trigger either state on its own.
 
 Because the grab happens *before* your compositor ever sees the raw
 device, the hotkey has to be recognized by CatLock itself - it cannot be
@@ -60,29 +69,33 @@ Read this before relying on CatLock to protect real work:
   exactly the primitives a malicious keylogger would use. Read
   `catlock.py` yourself before running it - it's a few hundred lines by
   design, so that this is realistic to do.
-- **A bug or crash could leave the keyboard non-functional** until the
-  process is restarted. CatLock installs signal handlers to release its
-  grab cleanly on `SIGINT`/`SIGTERM`, and the provided systemd unit
-  restarts it automatically on failure - but no such handling is
-  bulletproof.
+- **A bug or crash could leave the keyboard (and trackpad, if configured)
+  non-functional** until the process is restarted. CatLock installs
+  signal handlers to release its grabs cleanly on `SIGINT`/`SIGTERM`, and
+  the provided systemd unit restarts it automatically on failure - but no
+  such handling is bulletproof.
 - **Test extensively before you rely on it.** Toggle lock/unlock
   dozens of times, with different held-down durations, before trusting
   it during real work. Keep an external USB keyboard, or SSH access from
   another machine, available the first several days in case you need to
-  `pkill -f catlock.py` to get your keyboard back. (Your mouse/trackpad
-  alone won't get you out of a stuck lock - you need another keyboard or
-  a remote shell.)
-- **Identify your device carefully.** Use `python3 catlock.py --identify`
-  (see "Finding the right device" below) rather than guessing a
-  `device_name` substring - some keyboards expose multiple identically-
+  `pkill -f catlock.py` to get your keyboard back. If you've enabled
+  `lock_trackpad`, your trackpad is grabbed too and won't get you out of a
+  stuck lock either - you need another keyboard or a remote shell
+  regardless.
+- **Identify your device(s) carefully.** Use `python3 catlock.py
+  --identify` (see "Finding the right device" below) rather than guessing
+  a `device_name` substring - some keyboards expose multiple identically-
   named `/dev/input/eventN` nodes where only one is real, and a
-  substring match can silently grab the wrong one. Also make sure
-  whatever you target is only your intended keyboard, especially on a
-  machine anyone else might use, or where you might plug in an external
-  keyboard you'd forget is also being grabbed.
-- Locking only affects the one device CatLock grabs. It has no effect on
-  screen lock, power button, or anything else - by design, so the screen
-  stays alive and you can keep watching whatever's running.
+  substring match can silently grab the wrong one. The same applies to
+  `trackpad_device_name`/`trackpad_device_path` if you enable trackpad
+  locking. Also make sure whatever you target is only your intended
+  device, especially on a machine anyone else might use, or where you
+  might plug in an external keyboard/trackpad you'd forget is also being
+  grabbed.
+- Locking only affects the device(s) CatLock is configured to grab (the
+  keyboard, and optionally the trackpad). It has no effect on screen
+  lock, power button, or anything else - by design, so the screen stays
+  alive and you can keep watching whatever's running.
 
 ## Requirements
 
@@ -174,6 +187,9 @@ Copy `config.example.yaml` to `config.yaml` and edit:
 | `sound`        | Play a sound (a meow, by default) on every lock/unlock             |
 | `sound_file`   | Path to the sound file; relative paths resolve against this repo   |
 | `log_file`     | Optional extra log file path, besides stdout                       |
+| `lock_trackpad` | Lock the trackpad in lockstep with the keyboard (same combo, no separate hotkey); default `true`, but has no effect until you set one of the two keys below |
+| `trackpad_device_path` | Stable `/dev/input/by-id/...` (or `by-path/...`) symlink for the trackpad (preferred - see below) |
+| `trackpad_device_name` | Case-insensitive substring match against the trackpad's evdev name; only used if `trackpad_device_path` is unset |
 
 ### Sound
 
@@ -195,10 +211,13 @@ so a slow or missing player never delays the actual lock/unlock.
 python3 catlock.py --identify
 ```
 
-Type on the keyboard you want CatLock to grab when it says to. It
-watches every input device at once, reports which one(s) actually saw
-your keystrokes, and prints the exact `device_path` (or `device_name` as
-a fallback) to paste into `config.yaml`.
+Type on the keyboard (or click the trackpad) you want CatLock to grab
+when it says to - it works for any device with buttons, not just
+keyboards. It watches every input device at once, reports which one(s)
+actually saw activity, and prints the exact `device_path` (or
+`device_name` as a fallback) to paste into `config.yaml` - use it as-is
+for the keyboard, or under the `trackpad_device_path`/`trackpad_device_name`
+keys if you clicked the trackpad.
 
 Use `--identify` instead of guessing from `--list-devices` alone,
 especially on gaming/RGB keyboards: **some keyboards - including some
@@ -220,6 +239,12 @@ under a completely different, sometimes-duplicated name.
 since those are stable across reboots (unlike raw `/dev/input/eventN`
 numbers, which can shift). Set `device_path` to that value in
 `config.yaml` and it takes priority over `device_name` automatically.
+
+Built-in laptop trackpads are frequently i2c (not USB) devices and often
+have no `/dev/input/by-id/...` symlink at all - if `--identify` doesn't
+print one, fall back to `trackpad_device_name`, but only if `--list-devices`
+shows it as a unique, non-duplicated name (the same caveat as the
+keyboard above).
 
 ## Running
 
@@ -290,12 +315,19 @@ file if that's useful to you.
   normally, that's the confirming symptom.
 - **`PermissionError` on startup** - see the "Permissions" section
   above; you likely need the udev rule and/or `input` group membership.
-- **Keyboard seems stuck locked** - from another device or SSH session,
-  run `pkill -f catlock.py`; CatLock's exit handler releases its grab.
-  If it was killed with `SIGKILL` (`-9`) instead of a normal signal, the
-  grab may need `sudo fuser -k /dev/input/eventX` or a reboot as a last
-  resort - this is why testing thoroughly before relying on it matters.
-  Since lock state is never persisted to disk, restarting the service
+- **Trackpad locking silently doesn't happen** - check the startup log
+  for a line like `lock_trackpad is enabled but neither
+  trackpad_device_path nor trackpad_device_name is set` or `no input
+  device matched trackpad_device_name substring '...'`. Either is
+  non-fatal by design (CatLock falls back to keyboard-only rather than
+  crashing) - run `python3 catlock.py --identify` and click your
+  trackpad to get the right value.
+- **Keyboard (or trackpad) seems stuck locked** - from another device or
+  SSH session, run `pkill -f catlock.py`; CatLock's exit handler releases
+  both grabs. If it was killed with `SIGKILL` (`-9`) instead of a normal
+  signal, the grab may need `sudo fuser -k /dev/input/eventX` or a reboot
+  as a last resort - this is why testing thoroughly before relying on it
+  matters. Since lock state is never persisted to disk, restarting the service
   (or rebooting) always comes back unlocked - it can never boot up
   already stuck locked.
 - **Modifier keys seem stuck after toggling** - please open an issue
