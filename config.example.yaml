@@ -12,6 +12,17 @@
 # device_name instead.
 # device_path: "/dev/input/by-id/usb-Some_Keyboard_Name-event-kbd"
 
+# More than one keyboard (e.g. the laptop's built-in one plus an external
+# USB keyboard)? List them all here instead - run --identify once per
+# keyboard to get each path. The combo works on any of them (it must be
+# held on a single keyboard), and locking blocks all of them. A keyboard
+# that's unplugged, or not plugged in when catlock starts, is grabbed
+# automatically within a couple of seconds of appearing, in whatever
+# locked/unlocked state catlock is in. Takes priority over device_path.
+# device_paths:
+#   - "/dev/input/by-id/usb-Builtin_Keyboard-event-kbd"
+#   - "/dev/input/by-id/usb-External_Keyboard-event-kbd"
+
 # Fallback: substring match (case-insensitive) against the device name
 # reported by `python3 catlock.py --list-devices` or
 # `cat /proc/bus/input/devices`. Only used if device_path above is unset.

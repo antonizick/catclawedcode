@@ -179,7 +179,8 @@ Copy `config.example.yaml` to `config.yaml` and edit:
 | Key            | Meaning                                                            |
 |----------------|---------------------------------------------------------------------|
 | `device_path`  | Stable `/dev/input/by-id/...` symlink to grab (preferred - see below) |
-| `device_name`  | Case-insensitive substring match against the keyboard's evdev name; only used if `device_path` is unset |
+| `device_name`  | Case-insensitive substring match against the keyboard's evdev name; only used if neither `device_paths` nor `device_path` is set |
+| `device_paths` | List of by-id paths, for several keyboards at once (e.g. built-in + external USB); takes priority over `device_path` - see "Multiple keyboards" below |
 | `lock_keys`    | List of `evdev.ecodes` `KEY_*` names, all held together, to lock   |
 | `unlock_keys`  | Same, to unlock (defaults to the same combo as `lock_keys`)        |
 | `hold_seconds` | How long the combo must be held before it triggers                 |
@@ -245,6 +246,28 @@ have no `/dev/input/by-id/...` symlink at all - if `--identify` doesn't
 print one, fall back to `trackpad_device_name`, but only if `--list-devices`
 shows it as a unique, non-duplicated name (the same caveat as the
 keyboard above).
+
+### Multiple keyboards
+
+If you use an external keyboard alongside the built-in one, CatLock has
+to grab both: a keyboard it doesn't grab bypasses it entirely, so the
+combo does nothing there and a cat on it isn't blocked. Run `--identify`
+once per keyboard and list every path under `device_paths`:
+
+```yaml
+device_paths:
+  - "/dev/input/by-id/usb-HP_HP_Gaming_Keyboard_000000000000-event-kbd"   # built-in
+  - "/dev/input/by-id/usb-SONiX_AMAZON_MD005_Wired_Keyboard-event-kbd"    # external
+```
+
+- The combo works on any listed keyboard, but must be held on a single
+  one (keys aren't pooled across keyboards).
+- Locking and unlocking apply to all of them, plus the trackpad.
+- Unplugging a keyboard doesn't stop the service; it is grabbed again
+  within about 2 seconds of being plugged back in, already in the current
+  locked/unlocked state. The same goes for a keyboard that wasn't plugged
+  in when CatLock started. The service only refuses to start if *none* of
+  the listed keyboards is present.
 
 ## Running
 
@@ -313,6 +336,11 @@ file if that's useful to you.
   `-v` and watch `journalctl --user -u catlock.service -f` while you
   type - if you see zero `key ... down/up` debug lines while typing
   normally, that's the confirming symptom.
+- **Combo works on one keyboard but not another** - the other keyboard
+  isn't grabbed (typically an external keyboard plugged in after setup).
+  Add it under `device_paths` (see "Multiple keyboards") and restart the
+  service; the startup log lists one `grabbed keyboard[N]` line per
+  keyboard.
 - **`PermissionError` on startup** - see the "Permissions" section
   above; you likely need the udev rule and/or `input` group membership.
 - **Trackpad locking silently doesn't happen** - check the startup log

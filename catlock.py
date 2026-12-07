@@ -42,6 +42,7 @@ except ImportError:
 REPO_DIR = Path(__file__).resolve().parent
 
 DEFAULT_CONFIG = {
+    "device_paths": None,
     "device_path": None,
     "device_name": "AT Translated Set 2 keyboard",
     "lock_keys": ["KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_L"],
@@ -356,10 +357,44 @@ class DeviceProxy:
         self.ui.write_event(event)
 
 
+class KeyboardSpec:
+    """One configured keyboard: a by-id path (preferred) or a name substring.
+    Kept separately from the open device so a keyboard that is unplugged, or
+    absent at startup, can be found and grabbed again when it shows up."""
+
+    def __init__(self, path: Optional[str] = None, name: Optional[str] = None):
+        self.path = path
+        self.name = name
+
+    def __str__(self) -> str:
+        return self.path if self.path else f"name~'{self.name}'"
+
+    def open(self) -> Optional[evdev.InputDevice]:
+        if self.path:
+            return find_device_by_path(self.path)
+        return find_device(self.name)
+
+
+def keyboard_specs_from_config(cfg: dict) -> list[KeyboardSpec]:
+    # device_paths (a list) wins; then device_path (a string, or a list for
+    # convenience); then device_name as the single-keyboard fallback.
+    paths = cfg.get("device_paths") or cfg.get("device_path")
+    if isinstance(paths, str):
+        paths = [paths]
+    if paths:
+        return [KeyboardSpec(path=p) for p in paths]
+    return [KeyboardSpec(name=cfg["device_name"])]
+
+
+# How often (seconds) to look for configured keyboards that aren't attached:
+# unplugged, or not present when catlock started.
+RESCAN_SECONDS = 2.0
+
+
 class CatLock:
     def __init__(
         self,
-        keyboard: DeviceProxy,
+        keyboard_specs: list[KeyboardSpec],
         lock_keys: set[int],
         unlock_keys: set[int],
         hold_seconds: float,
@@ -369,7 +404,11 @@ class CatLock:
         unlock_sound_path: Optional[Path] = None,
         trackpad: Optional[DeviceProxy] = None,
     ):
-        self.keyboard = keyboard
+        self.keyboard_specs = keyboard_specs
+        # Index into keyboard_specs -> attached proxy. A spec missing from
+        # here is currently unplugged/absent and is retried every
+        # RESCAN_SECONDS.
+        self.keyboards: dict[int, DeviceProxy] = {}
         self.trackpad = trackpad
         self.lock_keys = lock_keys
         self.unlock_keys = unlock_keys
@@ -379,15 +418,88 @@ class CatLock:
         self.lock_sound_path = lock_sound_path
         self.unlock_sound_path = unlock_sound_path
 
+        self.locked = False
         self.combo_since: Optional[float] = None
+        self._last_rescan = 0.0
+        # Specs we've already warned about being absent, so a keyboard that
+        # stays unplugged doesn't log a warning every RESCAN_SECONDS.
+        self._warned_absent: set[int] = set()
+
+    def _virtual_name(self, idx: int) -> str:
+        return "catlock-virtual-kbd" if idx == 0 else f"catlock-virtual-kbd-{idx + 1}"
+
+    def _attach_keyboard(self, idx: int) -> bool:
+        spec = self.keyboard_specs[idx]
+        try:
+            device = spec.open()
+        except OSError as exc:
+            # e.g. a just-plugged device whose udev permissions aren't set
+            # yet; the next rescan will try again.
+            log.debug("keyboard %s not openable yet: %s", spec, exc)
+            return False
+        if device is None:
+            if idx not in self._warned_absent:
+                log.warning("keyboard %s not present; will grab it when it appears", spec)
+                self._warned_absent.add(idx)
+            return False
+        attached_paths = {kb.device.path for kb in self.keyboards.values()}
+        if device.path in attached_paths:
+            log.warning("keyboard %s is the same device (%s) as another entry; skipping", spec, device.path)
+            device.close()
+            self._warned_absent.add(idx)
+            return False
+        proxy = DeviceProxy(f"keyboard[{idx}]", device, virtual_name=self._virtual_name(idx))
+        try:
+            proxy.grab()
+        except OSError:
+            proxy.ui.close()
+            device.close()
+            raise
+        # Join the current state directly; no held keys to wait out.
+        proxy.locked = self.locked
+        self.keyboards[idx] = proxy
+        self._warned_absent.discard(idx)
+        return True
+
+    def _detach(self, proxy: DeviceProxy, exc: OSError) -> None:
+        log.warning("%s (%s) went away: %s; releasing it", proxy.label, proxy.device.path, exc)
+        # The device is gone, so there's no grab left to release: just
+        # destroy its virtual clone and drop the dead file descriptor.
+        for closer in (proxy.ui.close, proxy.device.close):
+            try:
+                closer()
+            except Exception:
+                pass
+
+    def attach_initial(self) -> int:
+        for idx in range(len(self.keyboard_specs)):
+            self._attach_keyboard(idx)
+        self._last_rescan = time.monotonic()
+        return len(self.keyboards)
+
+    def _rescan(self) -> None:
+        now = time.monotonic()
+        if now - self._last_rescan < RESCAN_SECONDS:
+            return
+        self._last_rescan = now
+        for idx in range(len(self.keyboard_specs)):
+            if idx in self.keyboards:
+                continue
+            try:
+                if self._attach_keyboard(idx):
+                    log.info("keyboard %s attached (catlock is %s)", self.keyboard_specs[idx],
+                             "LOCKED" if self.locked else "unlocked")
+            except OSError as exc:
+                log.debug("could not grab keyboard %s yet: %s", self.keyboard_specs[idx], exc)
 
     def close(self) -> None:
-        self.keyboard.close()
+        for proxy in self.keyboards.values():
+            proxy.close()
+        self.keyboards.clear()
         if self.trackpad is not None:
             self.trackpad.close()
 
     def run(self) -> None:
-        self.keyboard.grab()
         if self.trackpad is not None:
             self.trackpad.grab()
         log.info(
@@ -396,9 +508,6 @@ class CatLock:
             sorted(ecodes.KEY[c] for c in self.unlock_keys),
             self.hold_seconds,
         )
-        fds = [self.keyboard.device.fd]
-        if self.trackpad is not None:
-            fds.append(self.trackpad.device.fd)
         try:
             # A plain `for event in device.read_loop()` only re-evaluates
             # anything when a new event arrives - if you hold the combo
@@ -407,23 +516,47 @@ class CatLock:
             # with a short timeout lets us check elapsed hold time on a
             # steady cadence regardless of whether new events show up.
             while True:
+                by_fd = {kb.device.fd: (idx, kb) for idx, kb in self.keyboards.items()}
+                fds = list(by_fd)
+                if self.trackpad is not None:
+                    fds.append(self.trackpad.device.fd)
                 ready, _, _ = select.select(fds, [], [], 0.1)
-                if self.keyboard.device.fd in ready:
-                    for event in self.keyboard.device.read():
-                        self._handle_keyboard_event(event)
-                if self.trackpad is not None and self.trackpad.device.fd in ready:
-                    for event in self.trackpad.device.read():
-                        self.trackpad.handle_event(event)
+                for fd in ready:
+                    if fd in by_fd:
+                        idx, kb = by_fd[fd]
+                        try:
+                            for event in kb.device.read():
+                                self._handle_keyboard_event(kb, event)
+                        except OSError as exc:
+                            # Unplugged (ENODEV). Drop it and keep running on
+                            # the others; _rescan grabs it again on replug.
+                            self._detach(kb, exc)
+                            del self.keyboards[idx]
+                            self.combo_since = None
+                    elif self.trackpad is not None and fd == self.trackpad.device.fd:
+                        try:
+                            for event in self.trackpad.device.read():
+                                self.trackpad.handle_event(event)
+                        except OSError as exc:
+                            self._detach(self.trackpad, exc)
+                            self.trackpad = None
                 self._check_combo_timeout()
+                self._rescan()
         finally:
             self.close()
 
-    def _handle_keyboard_event(self, event) -> None:
-        self.keyboard.handle_event(event)
+    def _handle_keyboard_event(self, kb: DeviceProxy, event) -> None:
+        kb.handle_event(event)
 
         if event.type == ecodes.EV_KEY and event.value in (0, 1):
-            target = self.unlock_keys if self.keyboard.locked else self.lock_keys
-            if target and target.issubset(self.keyboard.pressed):
+            # The combo must be held on one keyboard; keys aren't pooled
+            # across keyboards (a cat on one plus a stray key on the other
+            # shouldn't add up to the combo).
+            target = self.unlock_keys if self.locked else self.lock_keys
+            held = bool(target) and any(
+                target.issubset(k.pressed) for k in self.keyboards.values()
+            )
+            if held:
                 if self.combo_since is None:
                     self.combo_since = time.monotonic()
                     # hold_seconds=0 means fire immediately on press rather
@@ -440,13 +573,18 @@ class CatLock:
             self.combo_since = None
 
     def _toggle(self) -> None:
-        locked = not self.keyboard.locked
+        locked = not self.locked
+        self.locked = locked
         state = "LOCKED" if locked else "unlocked"
         reason = f"combo held for >= {self.hold_seconds:.2f}s"
-        what = "keyboard + trackpad" if self.trackpad is not None else "keyboard"
+        n = len(self.keyboards)
+        what = "keyboard" if n == 1 else f"{n} keyboards"
+        if self.trackpad is not None:
+            what += " + trackpad"
         log.info("%s %s (%s)", what, state, reason)
 
-        self.keyboard.set_locked(locked)
+        for kb in self.keyboards.values():
+            kb.set_locked(locked)
         if self.trackpad is not None:
             self.trackpad.set_locked(locked)
 
@@ -502,25 +640,7 @@ def main() -> None:
 
     log.info("starting catlock with config: %s", {k: v for k, v in cfg.items()})
 
-    if cfg.get("device_path"):
-        device = find_device_by_path(cfg["device_path"])
-        if device is None:
-            log.error(
-                "device_path '%s' does not resolve to an existing device. "
-                "Check the symlink still exists under /dev/input/by-id/.",
-                cfg["device_path"],
-            )
-            sys.exit(1)
-    else:
-        device = find_device(cfg["device_name"])
-        if device is None:
-            log.error(
-                "no input device matched name substring '%s'. Run "
-                "'python3 catlock.py --list-devices' to see available devices "
-                "and update device_name (or set device_path) in your config.",
-                cfg["device_name"],
-            )
-            sys.exit(1)
+    keyboard_specs = keyboard_specs_from_config(cfg)
 
     trackpad_device = None
     if cfg.get("lock_trackpad"):
@@ -577,7 +697,6 @@ def main() -> None:
                 unlock_sound_path,
             )
 
-    keyboard_proxy = DeviceProxy("keyboard", device, virtual_name="catlock-virtual-kbd")
     trackpad_proxy = (
         DeviceProxy("trackpad", trackpad_device, virtual_name="catlock-virtual-trackpad")
         if trackpad_device is not None
@@ -585,7 +704,7 @@ def main() -> None:
     )
 
     catlock = CatLock(
-        keyboard=keyboard_proxy,
+        keyboard_specs=keyboard_specs,
         lock_keys=lock_keys,
         unlock_keys=unlock_keys,
         hold_seconds=float(cfg["hold_seconds"]),
@@ -603,17 +722,34 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
+    def _permission_error(exc: OSError) -> None:
+        log.error(
+            "permission denied opening/grabbing an input device (%s). See the "
+            "README section 'Permissions' - you likely need the udev rule "
+            "and/or 'input' group membership installed by install.sh.",
+            exc,
+        )
+        catlock.close()
+        sys.exit(1)
+
+    try:
+        attached = catlock.attach_initial()
+    except PermissionError as exc:
+        _permission_error(exc)
+    if attached == 0:
+        log.error(
+            "none of the configured keyboards (%s) is present. Run "
+            "'python3 catlock.py --identify' and set device_paths (or "
+            "device_path / device_name) in your config.",
+            ", ".join(str(s) for s in keyboard_specs),
+        )
+        catlock.close()
+        sys.exit(1)
+
     try:
         catlock.run()
-    except PermissionError:
-        devices_desc = device.path if trackpad_device is None else f"{device.path} or {trackpad_device.path}"
-        log.error(
-            "permission denied opening/grabbing %s. See the README section "
-            "'Permissions' - you likely need the udev rule and/or 'input' "
-            "group membership installed by install.sh.",
-            devices_desc,
-        )
-        sys.exit(1)
+    except PermissionError as exc:
+        _permission_error(exc)
     except SystemExit:
         pass
     except Exception:
